@@ -1,0 +1,10 @@
+﻿.spark-tmp/
+.venv/
+docker/init/
+docker/volumes/
+jars/
+landing/
+__pycache__/
+*.pyc
+.env
+.ipynb_checkpoints/

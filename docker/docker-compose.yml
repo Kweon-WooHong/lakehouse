@@ -1,0 +1,195 @@
+name: lakehouse
+
+networks:
+  lakenet:
+    driver: bridge
+
+services:
+  # ============ CORE : Object Storage ============
+  minio:
+    image: quay.io/minio/minio:latest
+    container_name: minio
+    profiles: ["core"]
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: admin
+      MINIO_ROOT_PASSWORD: admin12345
+      # MC_HOST_local: http://admin:admin12345@localhost:9000   # ← 추가
+      # MINIO_DOMAIN: minio  # 삭제. virtual-host 스타일 주소를 활성화. 전부 path-style을 쓰는 구성이라 불필요하고 혼란만 유발
+    ports:
+      - "9000:9000"   # S3 API
+      - "9001:9001"   # Web Console
+    volumes:
+      - ./volumes/minio:/data
+    networks: [lakenet]
+    healthcheck:
+      test: ["CMD", "mc", "ready", "local"]
+      interval: 10s
+      retries: 5
+
+  # 버킷 자동 생성용 1회성 컨테이너
+  minio-init:
+    image: quay.io/minio/mc:latest
+    container_name: minio-init
+    profiles: ["core"]
+    depends_on:
+      minio:
+        condition: service_healthy
+    networks: [lakenet]
+    entrypoint: |
+      /bin/sh -c "
+      mc alias set local http://minio:9000 admin admin12345;
+      mc mb -p local/lakehouse;
+      mc mb -p local/warehouse-archive;
+      echo '>>> buckets ready'; exit 0;
+      "
+    # mc anonymous set download local/lakehouse;  # 데이터 레이크 버킷을 익명 읽기 공개로 설정. 학습용이라도 삭제 권장. 들여쓰기4간 주의!!!
+    # 반드시 반각 |(U+007C) 사용  ← 전각 ｜(U+FF5C) 안됨
+
+  # ============ CORE : Iceberg REST Catalog ============
+  nessie:
+    image: ghcr.io/projectnessie/nessie:0.108.3   # latest 대신 버전 고정 권장
+    container_name: nessie
+    profiles: ["core"]
+    ports:
+      - "19120:19120"
+    environment:
+      # 학습용: RocksDB 로컬 영속화 (컨테이너 1개로 끝)
+      nessie.version.store.type: ROCKSDB
+      nessie.version.store.persist.rocks.database-path: /nessie/data
+      nessie.server.authentication.enabled: "false"
+
+      # 시크릿이 안 풀리면 기동 실패시켜 조용한 오류 방지
+      nessie.catalog.validate-secrets: "true"
+
+      # Iceberg REST 엔드포인트에서 사용할 기본 warehouse
+      nessie.catalog.default-warehouse: warehouse
+      nessie.catalog.warehouses.warehouse.location: s3://lakehouse/warehouse/   # 끝 슬래시
+
+      # Nessie 컨테이너가 MinIO를 부를 주소
+      nessie.catalog.service.s3.default-options.endpoint: http://minio:9000/
+      # ★ Windows 호스트의 Spark가 부를 주소 (없으면 다음 단계에서 반드시 실패)
+      nessie.catalog.service.s3.default-options.external-endpoint: http://127.0.0.1:9000/
+      nessie.catalog.service.s3.default-options.path-style-access: "true"
+      nessie.catalog.service.s3.default-options.region: us-east-1
+      nessie.catalog.service.s3.default-options.auth-type: STATIC
+      # 로컬 학습용: 요청 서명 위임 끄고 클라이언트가 직접 키로 접근
+      nessie.catalog.service.s3.default-options.request-signing-enabled: "false"
+
+      nessie.catalog.service.s3.default-options.access-key: urn:nessie-secret:quarkus:nessie.catalog.secrets.access-key
+      nessie.catalog.secrets.access-key.name: admin
+      nessie.catalog.secrets.access-key.secret: admin12345
+    volumes:
+      - ./volumes/nessie:/nessie/data
+    networks: [lakenet]
+    depends_on:
+      minio:
+        condition: service_healthy  # 변경. depends_on: [minio] -> 조건 없어서 MinIO 준비 전에 Nessie 기동 가능
+      minio-init:
+        condition: service_completed_successfully  # ← Nessie가 기동 시점에 버킷 존재를 검사하진 않아서 대개 괜찮지만, 순서를 확실히 하려면 추가        
+
+  # ============ Source : MySQL DB ============
+  mysql:
+    image: mysql:8.4
+    container_name: mysql
+    profiles: ["source"]
+    command:
+      - --server-id=1
+      - --log-bin=mysql-bin
+      - --binlog-format=ROW
+      - --binlog-row-image=FULL
+      - --gtid-mode=ON
+      - --enforce-gtid-consistency=ON
+    environment:
+      MYSQL_ROOT_PASSWORD: rootpass
+      MYSQL_DATABASE: shop
+      MYSQL_USER: lakeuser
+      MYSQL_PASSWORD: lakepass
+    ports: ["3306:3306"]
+    volumes:
+      - ./volumes/mysql:/var/lib/mysql
+      - ./init/mysql:/docker-entrypoint-initdb.d
+    networks: [lakenet]
+
+  # ============ Streaming : Kafka ================
+  kafka:
+    image: apache/kafka:4.0.0
+    container_name: kafka
+    profiles: ["stream"]
+    ports:
+      - "9092:9092"
+    environment:
+      # KRaft 모드 활성화 (ZooKeeper 없이 실행)
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_LISTENERS: PLAINTEXT://:29092,CONTROLLER://:9093,PLAINTEXT_HOST://:9092
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:29092,PLAINTEXT_HOST://localhost:9092
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT,PLAINTEXT_HOST:PLAINTEXT
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:9093
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
+
+      # ★ 추가: 이게 없으면 아래 volumes 마운트가 무의미해짐
+      KAFKA_LOG_DIRS: /var/lib/kafka/data
+
+      # 1노드 클러스터 필수 추가 설정
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_DEFAULT_REPLICATION_FACTOR: 1
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "true"
+
+      # 외부 클러스터 ID (고유 문자열)
+      # 주의: 볼륨에 한번 기록되면 변경 불가 (변경 시 볼륨도 삭제 필요)
+      CLUSTER_ID: 4L6g3nShT-eMCtK--X86sw
+    volumes:
+      - kafka-data:/var/lib/kafka/data   # ★ 변경: bind mount → named volume
+    networks: [lakenet]
+    healthcheck:
+      test: ["CMD-SHELL", "/opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server localhost:9092 >/dev/null 2>&1"]
+      interval: 30s
+      timeout: 10s
+      retries: 10
+      start_period: 30s
+
+  kafka-ui:
+    image: provectuslabs/kafka-ui:v0.7.2   # latest 대신 고정
+    container_name: kafka-ui
+    profiles: ["stream"]
+    ports: ["8085:8080"]
+    environment:
+      KAFKA_CLUSTERS_0_NAME: local
+      KAFKA_CLUSTERS_0_BOOTSTRAPSERVERS: kafka:29092
+      KAFKA_CLUSTERS_0_KAFKACONNECT_0_NAME: debezium
+      KAFKA_CLUSTERS_0_KAFKACONNECT_0_ADDRESS: http://connect:8083
+      DYNAMIC_CONFIG_ENABLED: "true"
+    networks: [lakenet]
+    depends_on:
+      kafka:
+        condition: service_healthy
+
+  # ============ CDC : Debezium (Kafka Connect) ============
+  connect:
+    image: quay.io/debezium/connect:3.0   # ★ latest 대신 고정 (quay.io에서 태그 확인)
+    container_name: connect
+    profiles: ["stream"]
+    ports: ["8083:8083"]
+    environment:
+      BOOTSTRAP_SERVERS: kafka:29092
+      GROUP_ID: lakehouse-connect
+      CONFIG_STORAGE_TOPIC: _connect_configs
+      OFFSET_STORAGE_TOPIC: _connect_offsets
+      STATUS_STORAGE_TOPIC: _connect_status
+      KEY_CONVERTER: org.apache.kafka.connect.json.JsonConverter
+      VALUE_CONVERTER: org.apache.kafka.connect.json.JsonConverter
+      CONNECT_KEY_CONVERTER_SCHEMAS_ENABLE: "false"
+      CONNECT_VALUE_CONVERTER_SCHEMAS_ENABLE: "false"
+    networks: [lakenet]
+    depends_on:                # ★ mysql 제거 (프로필 충돌 + 기동 시점에 불필요)
+      kafka:
+        condition: service_healthy
+
+# ↓ 파일 최하단 (services와 같은 레벨)에 추가
+volumes:
+  kafka-data:

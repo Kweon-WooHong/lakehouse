@@ -1,0 +1,71 @@
+name: lakehouse
+
+networks:
+  lakenet:
+    driver: bridge
+
+services:
+  # ============ CORE : Object Storage ============
+  minio:
+    image: quay.io/minio/minio:latest
+    container_name: minio
+    profiles: ["core"]
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: admin
+      MINIO_ROOT_PASSWORD: admin12345
+      MINIO_DOMAIN: minio
+    ports:
+      - "9000:9000"   # S3 API
+      - "9001:9001"   # Web Console
+    volumes:
+      - ./volumes/minio:/data
+    networks: [lakenet]
+    healthcheck:
+      test: ["CMD", "mc", "ready", "local"]
+      interval: 10s
+      retries: 5
+
+  # 버킷 자동 생성용 1회성 컨테이너
+  minio-init:
+    image: quay.io/minio/mc:latest
+    container_name: minio-init
+    profiles: ["core"]
+    depends_on:
+      minio:
+        condition: service_healthy
+    networks: [lakenet]
+    entrypoint: >
+      /bin/sh -c "
+      mc alias set local http://minio:9000 admin admin12345;
+      mc mb -p local/lakehouse;
+      mc mb -p local/warehouse-archive;
+      mc anonymous set download local/lakehouse;
+      echo '>>> buckets ready'; exit 0;
+      "
+
+  # ============ CORE : Iceberg REST Catalog ============
+  nessie:
+    image: ghcr.io/projectnessie/nessie:latest
+    container_name: nessie
+    profiles: ["core"]
+    ports:
+      - "19120:19120"
+    environment:
+      # 학습용: RocksDB 로컬 영속화 (컨테이너 1개로 끝)
+      NESSIE_VERSION_STORE_TYPE: ROCKSDB
+      NESSIE_VERSION_STORE_PERSIST_ROCKS_DATABASE_PATH: /nessie/data
+      # Iceberg REST 엔드포인트에서 사용할 기본 warehouse
+      NESSIE_CATALOG_VALIDATE_SECRETS: "true"
+      NESSIE_CATALOG_DEFAULT_WAREHOUSE: warehouse
+      NESSIE_CATALOG_WAREHOUSES_WAREHOUSE_LOCATION: s3://lakehouse/warehouse
+      NESSIE_CATALOG_SERVICE_S3_DEFAULT_OPTIONS_ENDPOINT: http://minio:9000
+      NESSIE_CATALOG_SERVICE_S3_DEFAULT_OPTIONS_PATH_STYLE_ACCESS: "true"
+      NESSIE_CATALOG_SERVICE_S3_DEFAULT_OPTIONS_REGION: us-east-1
+      NESSIE_CATALOG_SERVICE_S3_DEFAULT_OPTIONS_ACCESS_KEY: urn:nessie-secret:quarkus:nessie.catalog.secrets.access-key
+      NESSIE_CATALOG_SECRETS_ACCESS_KEY_NAME: admin
+      NESSIE_CATALOG_SECRETS_ACCESS_KEY_SECRET: admin12345
+    volumes:
+      - ./volumes/nessie:/nessie/data
+    networks: [lakenet]
+    depends_on: [minio]
